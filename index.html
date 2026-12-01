@@ -172,7 +172,7 @@ input.num {
 
   // ===== 設定 =====
   // B案: node tools/build-web.mjs でWebアプリURLを入れた公開用ファイルを作る。空欄ならデモ表示。
-  var API_URL = 'https://script.google.com/macros/s/AKfycbw9r7OO8XddUdHJxZMTx3aSjdVnDK25JLk3VJKEd8BaVKaz6bgpKipOgeIlhAcE8pbCMw/exec';
+  var API_URL = "https://script.google.com/macros/s/AKfycbw9r7OO8XddUdHJxZMTx3aSjdVnDK25JLk3VJKEd8BaVKaz6bgpKipOgeIlhAcE8pbCMw/exec";
   // A案: Apps Script が場所IDを埋め込む（外部で開いた場合はそのまま残る）
   var SERVER_PLACE = '<?!= place ?>';
 
@@ -183,7 +183,7 @@ input.num {
   var sendingSelections = Object.create(null);
   var app = document.getElementById('app');
   var modal = document.getElementById('modal');
-  var state = { place: readPlace(), texts: {}, event: '', visitId: uid(), load: 0 };
+  var state = { place: readPlace(), texts: {}, event: '', visit: newVisit(), load: 0 };
   var memory = Object.create(null);
 
   var TEXT_DEFAULTS = {
@@ -191,6 +191,7 @@ input.num {
     '番号保存案内': '参加番号は自動で発行・保存されます。この番号はほかの会場でも使います。念のためスクリーンショットで保存してください。',
     '参加番号ラベル': '参加番号',
     '番号入力ボタン': '参加番号を持っている',
+    '新規番号ボタン': '新しい番号で参加する',
     '番号変更ボタン': '別の番号で参加する',
     '番号入力見出し': '参加番号を入力',
     '番号確認ボタン': '確認する',
@@ -281,6 +282,7 @@ input.num {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
     return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   }
+  function newVisit() { return { id: uid(), openedAt: new Date().toISOString() }; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function msg(code) { return T(MSG[code] || MSG.server); }
   function head(pid) {
@@ -342,7 +344,7 @@ input.num {
     return esc(value) + '<small>' + esc(T('得点単位')) + '</small>';
   }
 
-  // ===== 通信（失敗したら 1秒・2秒・4秒・8秒＋揺らぎで自動再試行） =====
+  // ===== 通信（失敗したら 1秒・2秒で自動再試行） =====
   function raw(action, payload) {
     if (MODE === 'A') {
       return new Promise(function (res, rej) {
@@ -350,28 +352,38 @@ input.num {
       });
     }
     if (MODE === 'B') {
-      return fetch(API_URL, {
-        method: 'POST', redirect: 'follow', mode: 'cors', credentials: 'omit', keepalive: action === 'select',
+      var options = {
+        method: 'POST', redirect: 'follow', mode: 'cors', credentials: 'omit', keepalive: action === 'select' || action === 'visit',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: action, payload: payload })
-      }).then(function (r) { if (!r.ok) throw new Error('network'); return r.json(); });
+      };
+      var controller = typeof AbortController === 'function' ? new AbortController() : null;
+      if (controller) options.signal = controller.signal;
+      var timer = controller ? setTimeout(function () { controller.abort(); }, 12000) : null;
+      var response = fetch(API_URL, options).then(function (r) {
+        if (!r.ok) throw new Error('network');
+        return r.json();
+      });
+      return controller ? response.finally(function () { clearTimeout(timer); }) : response;
     }
     return sleep(250).then(function () { return Demo.api(action, JSON.parse(JSON.stringify(payload))); });
   }
   function call(action, payload) {
-    var waits = [1000, 2000, 4000, 8000];
+    var waits = [1000, 2000];
     var i = 0;
     function attempt() {
       return raw(action, payload).then(function (r) {
-        if (r && r.error === 'busy' && i < waits.length) return sleep(waits[i++] + Math.floor(Math.random() * 251)).then(attempt);
+        if (r && r.error === 'busy' && i < waits.length) return sleep(waits[i++]).then(attempt);
         return r || { ok: false, error: 'server' };
       }, function () {
-        if (i < waits.length) return sleep(waits[i++] + Math.floor(Math.random() * 251)).then(attempt);
+        if (i < waits.length) return sleep(waits[i++]).then(attempt);
         return { ok: false, error: 'network' };
       });
     }
     return attempt();
   }
+
+  function connectionFailed(code) { return MODE === 'B' && (code === 'network' || code === 'busy'); }
 
   function sendSelection(key, selection) {
     if (sendingSelections[key]) return;
@@ -397,43 +409,60 @@ input.num {
   }
 
   // ===== 画面 =====
-  function start() {
+  function start() { openParticipant(); }
+
+  function openParticipant(replacePid) {
     state.placeName = '';
     loading();
     var ticket = ++state.load;
-    var place = state.place, visitId = state.visitId;
-    function request() {
+    var place = state.place;
+    function prepare() {
       var pid = store.get(PID_KEY);
-      if (!pid) return issue(place, visitId);
-      return call('init', { place: place, pid: pid, visitId: visitId }).then(function (r) {
-        if (r.error !== 'pid_not_found' || ticket !== state.load) return r;
-        if (store.get(PID_KEY) === pid) { store.del(PID_KEY); store.del(ISSUE_KEY); }
-        return issue(place, visitId);
-      });
+      if (replacePid && pid === replacePid) {
+        store.del(PID_KEY);
+        store.del(ISSUE_KEY);
+        pid = '';
+      }
+      if (pid) return { pid: pid };
+      var req = store.get(ISSUE_KEY) || uid();
+      store.set(ISSUE_KEY, req);
+      return { requestId: req };
     }
     var locks = typeof navigator !== 'undefined' && navigator.locks;
-    var pending = !store.get(PID_KEY) && locks
-      ? locks.request('qrRally.issue', request).catch(request)
-      : request();
-    pending.then(function (r) {
+    // ロックは発行IDの共有まで。通信の間は他のタブを待たせない。
+    var pending = locks && (replacePid || !store.get(PID_KEY))
+      ? locks.request('qrRally.issue', prepare).catch(prepare)
+      : Promise.resolve(prepare());
+    pending.then(function (opening) {
       if (ticket !== state.load) return;
-      absorb(r);
-      if (!r.ok) {
-        if (r.error === 'closed' || r.error === 'place_not_found') return showUnavailable(r.error);
-        return showError(r.error);
-      }
-      route(r);
-      resumeSelections();
+      var pid = opening.pid;
+      var request = pid ? call('init', { place: place, pid: pid }) : issue(place, opening.requestId);
+      return request.then(function (r) {
+        if (ticket !== state.load) return;
+        absorb(r);
+        if (!r.ok) {
+          if (pid && r.error === 'pid_not_found') return showNumberError(pid);
+          if (r.error === 'closed' || r.error === 'place_not_found') return showUnavailable(r.error);
+          return showError(r.error);
+        }
+        openResult(r);
+      });
     });
   }
 
-  function issue(place, visitId) {
-    var req = store.get(ISSUE_KEY) || uid();
-    store.set(ISSUE_KEY, req);
-    return call('issue', { place: place, requestId: req, visitId: visitId }).then(function (r) {
-      if (r.ok && r.pid && !store.get(PID_KEY)) store.set(PID_KEY, r.pid);
+  function issue(place, req) {
+    return call('issue', { place: place, requestId: req }).then(function (r) {
+      if (r.ok && r.pid && !store.get(PID_KEY) && store.get(ISSUE_KEY) === req) store.set(PID_KEY, r.pid);
       return r;
     });
+  }
+
+  function openResult(r) {
+    route(r);
+    if (MODE !== 'DEMO' && r.pid && r.place) {
+      call('visit', { pid: r.pid, place: r.place.id, visitId: state.visit.id, openedAt: state.visit.openedAt });
+    }
+    resumeSelections();
   }
 
   function route(r) {
@@ -455,6 +484,24 @@ input.num {
     on('retry', start);
   }
 
+  function showNumberError(pid) {
+    show('<div class="card" role="alert"><h1 id="view-title" tabindex="-1">' + esc(T('番号エラー')) + '</h1>' +
+      '<p class="pid">' + esc(fmtPid(pid)) + '</p></div>' +
+      '<div class="actions"><button class="btn main" id="enter">' + esc(T('番号入力ボタン')) + '</button>' +
+      '<button class="btn sub" id="new-number">' + esc(T('新規番号ボタン')) + '</button>' +
+      '<button class="btn sub" id="retry">' + esc(T('再読込ボタン')) + '</button></div>');
+    on('enter', showEnter);
+    var issuing = false;
+    on('new-number', function () {
+      if (issuing) return;
+      issuing = true;
+      state.visit = newVisit();
+      recoveryVisits = Object.create(null);
+      openParticipant(pid);
+    });
+    on('retry', start);
+  }
+
   var recoveryVisits = Object.create(null);
   function showEnter(errText) {
     show('<div class="card"><h1 id="pid-label">' + esc(T('番号入力見出し')) + '</h1>' +
@@ -473,15 +520,16 @@ input.num {
       var pid = input.value.replace(/\D/g, '');
       if (pid.length !== 10) return showEnter(T('番号桁数エラー'));
       loading(T('番号確認中'));
-      var visitId = pid === store.get(PID_KEY) ? state.visitId : (recoveryVisits[pid] || (recoveryVisits[pid] = uid()));
+      var visit = pid === store.get(PID_KEY) ? state.visit : (recoveryVisits[pid] || (recoveryVisits[pid] = newVisit()));
       var ticket = ++state.load;
-      call('init', { place: state.place, pid: pid, visitId: visitId }).then(function (r) {
+      call('init', { place: state.place, pid: pid }).then(function (r) {
         if (ticket !== state.load) return;
         absorb(r);
+        if (connectionFailed(r.error)) return showError(r.error);
         if (!r.ok) return showEnter(msg(r.error));
         store.set(PID_KEY, pid);
-        state.visitId = visitId;
-        route(r);
+        state.visit = visit;
+        openResult(r);
       });
     });
   }
@@ -489,7 +537,7 @@ input.num {
   function showQuiz(r) {
     var submitId = uid();
     var answers = {}, selectedAt = {};
-    var visitId = state.visitId, place = state.place;
+    var visit = state.visit, place = state.place;
     var html = '<div class="quiz-heading"><div class="quiz-mark" aria-hidden="true">' + stamp(state.placeName, false) +
       '</div><h1 id="view-title" tabindex="-1">' + esc(state.placeName) + '</h1></div>' + (r.place && r.place.desc ? '<div class="card"><p>' + esc(r.place.desc) + '</p></div>' : '') + linkButton(r.place) + '<div class="card">';
     html += '<div class="quiz-guide">' + basicGuidance() + '<p>' + esc(T('回答案内')) + '</p></div>';
@@ -514,7 +562,7 @@ input.num {
         answers[el.name] = el.value;
         selectedAt[el.name] = new Date().toISOString();
         if (MODE !== 'DEMO') {
-          var selection = { pid: r.pid, place: place, visitId: visitId, selectionId: uid(),
+          var selection = { pid: r.pid, place: place, visitId: visit.id, openedAt: visit.openedAt, selectionId: uid(),
             question: el.name, choice: el.value, at: selectedAt[el.name] };
           var key = SELECTION_PREFIX + selection.selectionId;
           store.set(key, JSON.stringify(selection));
@@ -531,9 +579,10 @@ input.num {
       sendBtn.disabled = true;
       if (changeBtn) changeBtn.disabled = true;
       sendBtn.textContent = T('回答送信中');
-      call('submit', { pid: r.pid, place: place, visitId: visitId, submitId: submitId,
+      call('submit', { pid: r.pid, place: place, visitId: visit.id, submitId: submitId,
         answers: Object.assign({}, answers), selectedAt: Object.assign({}, selectedAt) }).then(function (s) {
         absorb(s);
+        if (connectionFailed(s.error)) return showError(s.error);
         if (!s.ok) {
           sendBtn.disabled = false;
           if (changeBtn) changeBtn.disabled = false;
@@ -612,6 +661,7 @@ input.num {
         loading(T('交換処理中'));
         call('redeem', { pid: r.pid }).then(function (x) {
           absorb(x);
+          if (connectionFailed(x.error)) return showError(x.error);
           if (!x.ok) return showProgress(r, msg(x.error));
           showRedeemed(x, x.justNow);
         });
@@ -755,10 +805,10 @@ input.num {
       document.getElementById('dA').classList.toggle('on', !gbar.hidden);
     }
     bar.querySelectorAll('[data-p]').forEach(function (b) {
-      b.addEventListener('click', function () { state.place = b.dataset.p; state.visitId = uid(); recoveryVisits = Object.create(null); paint(); start(); });
+      b.addEventListener('click', function () { state.place = b.dataset.p; state.visit = newVisit(); recoveryVisits = Object.create(null); paint(); start(); });
     });
     document.getElementById('dA').addEventListener('click', function () { gbar.hidden = !gbar.hidden; paint(); });
-    document.getElementById('dR').addEventListener('click', function () { Demo.reset(); store.del(PID_KEY); store.del(ISSUE_KEY); state.visitId = uid(); recoveryVisits = Object.create(null); start(); });
+    document.getElementById('dR').addEventListener('click', function () { Demo.reset(); store.del(PID_KEY); store.del(ISSUE_KEY); state.visit = newVisit(); recoveryVisits = Object.create(null); start(); });
     paint();
   }
 
@@ -766,7 +816,7 @@ input.num {
   else readStartupCopy();
   window.addEventListener('pageshow', function (event) {
     if (!event.persisted) return;
-    state.visitId = uid();
+    state.visit = newVisit();
     recoveryVisits = Object.create(null);
     start();
   });

@@ -180,7 +180,7 @@ input.num {
 </head>
 <body>
 <div id="demo" hidden></div>
-<div id="gbar" hidden>A안에서는 이 위치에 Google의 안내 배너가 항상 표시됩니다(재현 이미지)</div>
+<div id="gbar" hidden>A案ではこの位置にGoogleの案内バナーが常に表示されます（再現イメージ）</div>
 <main id="app" tabindex="-1"><div class="spin"></div></main>
 <dialog id="modal" class="dialog" aria-labelledby="redeem-title" aria-describedby="redeem-description"></dialog>
 <script>
@@ -838,14 +838,14 @@ input.num {
     };
   })();
 
-  // デモ専用バー（사장님 확인용, A案・B案では表示されない）
+  // デモ専用バー（確認用, A案・B案では表示されない）
   function demoBar() {
     var bar = document.getElementById('demo');
     var gbar = document.getElementById('gbar');
     bar.hidden = false;
-    bar.innerHTML = '<div class="row"><span>데모: QR 찍기</span>' +
+    bar.innerHTML = '<div class="row"><span>デモ：QRを読み取る</span>' +
       ['A', 'B', 'C', 'D'].map(function (id) { return '<button data-p="' + id + '">' + id + '</button>'; }).join('') +
-      '<button id="dA">A안 배너 보기</button><button id="dR">데모 초기화</button></div>';
+      '<button id="dA">A案のバナーを表示</button><button id="dR">デモを初期化</button></div>';
     function paint() {
       bar.querySelectorAll('[data-p]').forEach(function (b) { b.classList.toggle('on', b.dataset.p === state.place); });
       document.getElementById('dA').classList.toggle('on', !gbar.hidden);
